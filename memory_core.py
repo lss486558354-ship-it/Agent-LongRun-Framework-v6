@@ -55,6 +55,8 @@ TYPE_PREFIXES: dict[str, str] = {
     "note": "N",
     "session": "S",
     "reference": "R",
+    # 轮次归档：LongRun 每轮结束自动写入的可交接审计记忆。
+    "turn": "T",
 }
 DEFAULT_PREFIX = "M"
 

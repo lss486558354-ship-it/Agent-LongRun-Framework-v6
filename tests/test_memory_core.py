@@ -66,6 +66,8 @@ def test_ids_increment_per_type(memory_home: Path) -> None:
     # 不同类型各自计数，互不干扰
     assert add(type="code_change")["id"] == "C_0001"
     assert add(type="issue")["id"] == "I_0001"
+    # 轮次归档（LongRun 可选组件）使用 T 前缀
+    assert add(type="turn")["id"] == "T_0001"
     # 未知类型走 DEFAULT_PREFIX
     assert add(type="weird-type")["id"] == "M_0001"
 

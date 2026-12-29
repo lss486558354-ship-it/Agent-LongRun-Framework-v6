@@ -99,7 +99,8 @@ def search_memory(keyword: str = "", type: str | None = None, limit: int = 10) -
 
     Args:
         keyword: 关键词，匹配标题、关键词标签和记录 ID。留空则按时间倒序返回最近记录。
-        type: 可选，按类型过滤。常用值：decision / code_change / issue / note / reference。
+        type: 可选，按类型过滤。常用值：decision / code_change / issue / note
+            / reference / turn。
         limit: 最多返回条数，1–50，默认 10。
 
     Returns:
@@ -199,7 +200,8 @@ def save_memory(
     - 得到了一个以后会反复用到的结论
 
     Args:
-        type: 记录类型。decision / code_change / issue / note / reference。
+        type: 记录类型。decision / code_change / issue / note / reference
+            / turn（LongRun 每轮结束自动写入的交接记忆）。
         title: **一行摘要**，要能脱离原文独立读懂（例：「改用独立浏览器上下文修复跨站污染」）。
         content: 完整原文。建议包含：背景、做了什么、为什么这样做、还有什么没做。
         keywords: 逗号分隔的关键词，用于以后检索（例：playwright,context,假阴性）。
