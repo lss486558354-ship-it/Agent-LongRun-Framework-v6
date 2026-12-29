@@ -417,3 +417,22 @@ python -m ruff check .
   `turn_archive`；`agent-memory-router-v2` 的 `TYPE_PREFIXES` 增加 `"turn": "T"`。
 - 新增 `tests/test_turn_archive.py`（15 个用例）；全量 `178 passed, 1 skipped`。
 - 备份：`.backups/20261230_turn-archive/`；问题记录：`BUG_DESCRIPTION.md`。
+
+### 2026-12-30 · PowerShell 工具绕过门禁修复
+
+- Windows 上 Claude Code 派发的是原生 `PowerShell` 工具（不是 `Bash`），
+  原 `WRITE_TOOLS = {"Write","Edit","MultiEdit","NotebookEdit","Bash"}` 不含
+  `PowerShell`，`handle_pre_tool_use` 第一行 `if tool not in WRITE_TOOLS: return 0`
+  直接把所有 PowerShell 调用放行 → 新项目会话 127 次 PowerShell 写入全部绕过
+  写门禁（SessionStart/Stop 仍正常触发，对照 `local_quantizatio_ws` 会话）。
+- `longrun_hook.py`：`WRITE_TOOLS` 增加 `"PowerShell"`；
+  `_tool_op_and_target()` 把 `PowerShell` 映射为 `("bash", None)`（无路径参数，
+  按 bash 操作校验）；`handle_pre_tool_use` 的伪造授权拦截从 `tool == "Bash"`
+  扩展为 `tool in ("Bash", "PowerShell")`。
+- `audit_log.py`：`extract_paths()` 对 `PowerShell` 也提取 `<shell> <command>`。
+- `danger_ops.py` 已覆盖 `Remove-Item -Recurse` / `Stop-Process -Force` 等
+  PowerShell 命令，无需改动。
+- 新增 5 个测试（`tests/test_gate_security.py`）：只读时 deny、无活动任务 deny、
+  授权后 allow、PowerShell 调 hook 被拒、审计记录 `<shell>`；全量
+  `183 passed, 1 skipped`。
+- 备份：`.backups/20261230_powershell-write-gate/`。

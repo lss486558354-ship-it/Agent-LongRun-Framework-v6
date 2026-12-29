@@ -50,7 +50,11 @@ except Exception:  # noqa: BLE001 - 缺依赖时静默降级
     tts = None  # type: ignore
     _HAS_TTS = False
 
-WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit", "Bash"})
+# 写工具白名单。Windows 上的 Claude Code 派发的是原生 `PowerShell` 工具
+# （不是 Bash），不做映射的话 PowerShell 调用会直接跳过门禁。
+WRITE_TOOLS = frozenset(
+    {"Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"}
+)
 
 DEFAULT_FLASH_MINUTES = flash_mode.DEFAULT_MINUTES
 PENDING_TTL_SECONDS = session_state.DEFAULT_PENDING_TTL_SECONDS
@@ -178,7 +182,8 @@ def is_longrun_hook_call(command: str) -> bool:
 
 
 def _tool_op_and_target(tool: str, tool_input: dict[str, Any]) -> tuple[str | None, str | None]:
-    if tool == "Bash":
+    # PowerShell 没有可约束的路径参数，与 Bash 一样按 bash 操作校验。
+    if tool in ("Bash", "PowerShell"):
         return "bash", None
     if tool in ("Write", "Edit", "MultiEdit"):
         value = tool_input.get("file_path")
@@ -1516,12 +1521,14 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> int:
     if not isinstance(tool_input, dict):
         tool_input = {}
 
-    if tool == "Bash" and is_longrun_hook_call(str(tool_input.get("command") or "")):
-        # 授权指令只接受宿主派发的 UserPromptSubmit 事件；Agent 不能借 Bash
-        # 调用 hook 脚本给自己开权限（即使当前有 flash / 租约也不需要）。
+    if tool in ("Bash", "PowerShell") and is_longrun_hook_call(
+        str(tool_input.get("command") or "")
+    ):
+        # 授权指令只接受宿主派发的 UserPromptSubmit 事件；Agent 不能借 Bash /
+        # PowerShell 调用 hook 脚本给自己开权限（即使当前有 flash / 租约也不需要）。
         reason = (
             "LongRun 门禁：授权指令只能由用户消息触发（UserPromptSubmit hook），"
-            "不能用 Bash 调用 LongRun hook 脚本。「Bash」被拒绝。"
+            f"不能用 {tool} 调用 LongRun hook 脚本。「{tool}」被拒绝。"
         )
         try:
             root = project_root(payload)

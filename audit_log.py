@@ -198,7 +198,7 @@ def find_last_write(
 
 def extract_paths(tool: str, tool_input: dict[str, Any]) -> list[str]:
     """从工具输入里提取可能被改动的路径，用于留痕与展示。"""
-    if tool == "Bash":
+    if tool in ("Bash", "PowerShell"):
         cmd = str(tool_input.get("command") or "")
         return [f"<shell> {cmd[:200]}"] if cmd else []
     for key in ("file_path", "notebook_path", "path"):

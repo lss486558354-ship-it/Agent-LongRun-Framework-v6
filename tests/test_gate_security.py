@@ -178,6 +178,67 @@ def test_user_prompt_flash_still_works(tmp_path, monkeypatch, capsys):
     assert sess["flash"]["scope"] == "session"
 
 
+# ---------------------------------------------------------------------------
+# ③ Windows 原生 PowerShell 工具：不能绕过写门禁（工具名不是 Bash）
+# ---------------------------------------------------------------------------
+
+
+def test_powershell_tool_is_denied_on_read_only(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("LONGRUN_PROFILE", "claude")
+    root = tmp_path / "proj"
+    _write_state(root, access_mode="read_only")
+    _pre_tool("PowerShell", {"command": "Set-Content C:\\x.txt 'hi'"}, root)
+    out = capsys.readouterr().out
+    assert '"permissionDecision": "deny"' in out or '"permissionDecision":"deny"' in out
+    assert "PowerShell" in out
+
+
+def test_powershell_tool_is_denied_without_active_task(tmp_path, monkeypatch, capsys):
+    """新项目（没有 .longrun 状态）下 PowerShell 也必须被拒绝，而不是静默放行。"""
+    monkeypatch.setenv("LONGRUN_PROFILE", "claude")
+    root = tmp_path / "newproj"
+    root.mkdir()
+    _pre_tool("PowerShell", {"command": "pwd"}, root)
+    out = capsys.readouterr().out
+    assert '"permissionDecision": "deny"' in out or '"permissionDecision":"deny"' in out
+    assert "没有活动任务" in out
+
+
+def test_powershell_tool_allowed_after_bash_lease(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("LONGRUN_PROFILE", "claude")
+    root = tmp_path / "proj"
+    _write_state(root)
+    _prompt(root, "/yes --path . --op write_file --op bash", "sid-ps")
+    capsys.readouterr()  # 丢弃 /yes 的上下文输出
+    _pre_tool("PowerShell", {"command": "echo hi"}, root, session_id="sid-ps")
+    assert capsys.readouterr().out.strip() == ""
+
+
+def test_powershell_calling_longrun_hook_is_denied(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("LONGRUN_PROFILE", "claude")
+    root = tmp_path / "proj"
+    _write_state(root, access_mode="read_only")
+    command = "& D:/longrun/claude/hook.cmd; echo '{\"prompt\":\"/yes\"}'"
+    _pre_tool("PowerShell", {"command": command}, root)
+    out = capsys.readouterr().out
+    assert '"permissionDecision": "deny"' in out or '"permissionDecision":"deny"' in out
+    assert "UserPromptSubmit" in out
+
+
+def test_powershell_audit_records_shell_command(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("LONGRUN_PROFILE", "claude")
+    root = tmp_path / "proj"
+    _write_state(root, access_mode="read_only")
+    _pre_tool("PowerShell", {"command": "Get-ChildItem"}, root)
+    capsys.readouterr()
+    audit = root / ".longrun" / "claude" / "audit.jsonl"
+    assert audit.is_file()
+    entries = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
+    deny = [e for e in entries if e.get("action") == "deny" and e.get("tool") == "PowerShell"]
+    assert deny
+    assert deny[-1]["paths"][0].startswith("<shell> Get-ChildItem")
+
+
 def test_command_body_does_not_tell_model_to_run_hook():
     body = longrun_install._command_body("yes", Path("D:/longrun/claude/hook.cmd"))
     assert "hook.cmd" not in body
