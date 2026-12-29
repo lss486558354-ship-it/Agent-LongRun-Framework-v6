@@ -159,6 +159,7 @@ class InMemoryBackend:
         "note": "N",
         "session": "S",
         "reference": "R",
+        "turn": "T",
     }
 
     def __init__(self) -> None:

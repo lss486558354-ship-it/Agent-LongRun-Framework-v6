@@ -1,4 +1,4 @@
-"""Claude Code hook 入口：把会话级写租约变成真实的写门禁。
+﻿"""Claude Code hook 入口：把会话级写租约变成真实的写门禁。
 
 一个文件服务四种 hook 事件，按 stdin 里的 `hook_event_name` 分派：
 
@@ -25,6 +25,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -566,6 +567,105 @@ def _agent(root: Path, strict_memory: bool = False):
     )
 
 
+def _remember_transcript_path(
+    root: Path,
+    ident: SessionIdentity | None,
+    transcript_path: Any,
+) -> None:
+    """把 payload.transcript_path 记进 session JSON（供轮次归档切片用）。"""
+    if ident is None or not transcript_path:
+        return
+    try:
+        store = SessionStore(state_dir(root))
+        with store.locked(ident.session_key):
+            sess = store.load_session(ident)
+            if sess.get("transcript_path") != str(transcript_path):
+                sess["transcript_path"] = str(transcript_path)
+                store.save_session(sess)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _turn_archive_backend(root: Path):
+    """轮次归档用的记忆后端；不可用时返回 None（归档 best-effort）。"""
+    try:
+        from memory_client import LocalMemoryBackend
+
+        return LocalMemoryBackend(project_path=root)
+    except Exception:  # noqa: BLE001 - router 缺失/项目异常时跳过归档
+        return None
+
+
+def _turn_archive_audit_path(root: Path) -> Path:
+    return state_dir(root) / "audit.jsonl"
+
+
+def _flush_pending_turn_archive(
+    root: Path,
+    ident: SessionIdentity | None,
+    store: SessionStore,
+) -> None:
+    """在推进新轮次前补档上一轮未完成的自动归档。"""
+    if ident is None:
+        return
+    try:
+        import turn_archive
+    except Exception:  # noqa: BLE001
+        return
+    memory = _turn_archive_backend(root)
+    if memory is None:
+        return
+    try:
+        state = load_canonical_state(root)
+    except Exception:  # noqa: BLE001
+        state = None
+    with contextlib.suppress(Exception):
+        turn_archive.flush_pending(
+            root,
+            store,
+            ident,
+            memory,
+            audit_path=_turn_archive_audit_path(root),
+            task_state=state,
+        )
+
+
+def _record_turn_archive_pending(
+    root: Path,
+    ident: SessionIdentity,
+    payload: dict[str, Any],
+) -> None:
+    """Stop：把本轮归档标记为 pending 并尝试立即归档（best-effort）。"""
+    try:
+        import turn_archive
+    except Exception:  # noqa: BLE001
+        return
+    store = SessionStore(state_dir(root))
+    transcript_path = payload.get("transcript_path") or None
+    with store.locked(ident.session_key):
+        sess = store.load_session(ident)
+        try:
+            turn_index = int(sess.get("turn_index") or 0)
+        except (TypeError, ValueError):
+            turn_index = 0
+        if turn_index <= 0:
+            return
+        if transcript_path:
+            sess["transcript_path"] = str(transcript_path)
+        start_line = int(sess.get("turn_start_offset") or 0)
+        pending = turn_archive.make_pending(
+            turn_index=turn_index,
+            transcript_path=str(transcript_path or sess.get("transcript_path") or "") or None,
+            start_line=start_line,
+            prompt=str(sess.get("turn_prompt") or ""),
+        )
+        sess["turn_archive"] = pending
+        store.save_session(sess)
+
+    # 立即尝试归档；失败由 flush 逻辑保留 pending，下轮补档。
+    _flush_pending_turn_archive(root, ident, store)
+
+
 def _ensure_active_task(root: Path) -> tuple[dict[str, Any] | None, str | None]:
     """确保 canonical task 存在且 in_progress；返回 (state_dict, error)。"""
     agent = _agent(root)
@@ -613,17 +713,31 @@ def _ensure_active_task(root: Path) -> tuple[dict[str, Any] | None, str | None]:
     return state, None
 
 
-def do_begin_turn(root: Path, actor: Path | None = None, ident: SessionIdentity | None = None) -> str:
+def do_begin_turn(
+    root: Path,
+    actor: Path | None = None,
+    ident: SessionIdentity | None = None,
+    *,
+    transcript_path: str | None = None,
+    prompt: str = "",
+) -> str:
     """只推进当前会话的 turn，并收回该会话自己的上一轮租约。
 
     不修改 canonical state，不碰其他会话，也不撤销项目级显式租约。
+    先补档上一轮未完成的轮次自动归档（turn archive），再推进新轮次。
     """
     if ident is None:
         return ""
     store = SessionStore(state_dir(root))
+    # 新轮次开始：上一轮若被中断/归档失败，先补档（best-effort，不阻断）。
+    _flush_pending_turn_archive(root, ident, store)
     old_id: str | None = None
     with store.locked(ident.session_key):
         sess = store.load_session(ident)
+        if transcript_path:
+            sess["transcript_path"] = str(transcript_path)
+        if prompt:
+            sess["turn_prompt"] = str(prompt)[:1200]
         try:
             previous_turn = int(sess.get("turn_index") or 0)
         except (TypeError, ValueError):
@@ -639,6 +753,17 @@ def do_begin_turn(root: Path, actor: Path | None = None, ident: SessionIdentity 
         sess["active_lease"] = None
         sess["access_mode"] = "read_only"
         sess["turn_index"] = previous_turn + 1 if previous_turn > 0 else 1
+        # 记录本轮 transcript 起始行：Stop 时只归档本轮切片。
+        # 真实 Claude Code 在 UserPromptSubmit 时已把本轮用户消息写进 transcript，
+        # 所以按 prompt 反查本轮起点，而不是简单取「当前行数」。
+        try:
+            import turn_archive
+
+            sess["turn_start_offset"] = turn_archive.find_turn_start_line(
+                sess.get("transcript_path"), prompt
+            )
+        except Exception:  # noqa: BLE001
+            sess["turn_start_offset"] = 0
         store.save_session(sess)
         new_turn = int(sess["turn_index"])
     _audit(
@@ -1085,6 +1210,14 @@ def do_yes(
         except (TypeError, ValueError):
             previous_turn = 0
         sess["turn_index"] = previous_turn + 1
+        try:
+            import turn_archive
+
+            sess["turn_start_offset"] = turn_archive.find_turn_start_line(
+                sess.get("transcript_path"), str(sess.get("turn_prompt") or "")
+            )
+        except Exception:  # noqa: BLE001
+            sess["turn_start_offset"] = 0
         lease = session_state.make_lease(
             root=root,
             ident=ident,
@@ -1656,7 +1789,19 @@ def _say_received(root: Path, ident: SessionIdentity | None = None) -> None:
 
 
 def handle_stop(payload: dict[str, Any]) -> int:
-    """会话/本轮结束时播报摘要。"""
+    """本轮结束：轮次自动归档（可选组件）+ TTS 播报。
+
+    轮次归档 best-effort：先把 pending 写进 session JSON，再尝试归档；
+    失败只保留 pending/failed，由下一轮 `do_begin_turn` 补档，绝不阻塞结束。
+    """
+    try:
+        root = project_root(payload)
+        sdir = state_dir(root)
+        ident = session_state.resolve_session_identity(payload, sdir)
+        if ident is not None:
+            _record_turn_archive_pending(root, ident, payload)
+    except Exception:  # noqa: BLE001 - 归档失败不能阻断结束
+        pass
     if not _HAS_TTS:
         return 0
     try:
@@ -1681,11 +1826,14 @@ def handle_user_prompt(payload: dict[str, Any]) -> int:
     head = head.lower()
     actor = project_root(payload)
     ident = session_state.resolve_session_identity(payload, state_dir(actor))
+    _remember_transcript_path(actor, ident, payload.get("transcript_path"))
+
+    transcript_path = payload.get("transcript_path") or None
 
     # 普通消息：只推进当前会话的 turn，收回该会话上一轮租约。
     # `/yes` / `/no` / `/longrun-*` 是授权指令，不按普通消息推进。
     if not head.startswith("/"):
-        do_begin_turn(actor, actor, ident)
+        do_begin_turn(actor, actor, ident, transcript_path=transcript_path, prompt=prompt)
         _say_received(actor, ident)
         return 0
     command_words = (
@@ -1697,7 +1845,7 @@ def handle_user_prompt(payload: dict[str, Any]) -> int:
     )
     is_config = head.startswith("/tts-")
     if head not in command_words and not is_config:
-        do_begin_turn(actor, actor, ident)
+        do_begin_turn(actor, actor, ident, transcript_path=transcript_path, prompt=prompt)
         _say_received(actor, ident)
         return 0
 
@@ -1787,11 +1935,22 @@ def handle_session_start(payload: dict[str, Any]) -> int:
             store = SessionStore(sdir)
             with store.locked(ident.session_key):
                 sess = store.load_session(ident, create=True)
+                if payload.get("transcript_path"):
+                    sess["transcript_path"] = str(payload.get("transcript_path"))
+                    store.save_session(sess)
                 turn = int(sess.get("turn_index") or 0)
+                pending = sess.get("turn_archive")
+            pending_text = ""
+            if isinstance(pending, dict) and pending.get("status") not in (None, "done"):
+                pending_text = (
+                    f"\n（上轮 turn {pending.get('turn_index')} 的归档未完成："
+                    f"{pending.get('status')}，下一轮开始时自动补档）"
+                )
             emit_context(
                 f"LongRun：{state_text} / 当前会话只读（turn {turn}，"
                 f"session {ident.session_id}）。写操作会先被拒绝并给出待批准请求："
-                "发送 /yes 批准本轮；也可 /yes --path <项目内路径> 预授权或 /longrun-flash。",
+                "发送 /yes 批准本轮；也可 /yes --path <项目内路径> 预授权或 /longrun-flash。"
+                + pending_text,
                 event="SessionStart",
             )
         else:

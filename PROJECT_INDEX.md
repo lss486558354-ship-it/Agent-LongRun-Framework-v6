@@ -386,3 +386,34 @@ python -m ruff check .
   `BUG_DESCRIPTION.md`。
 - 未改动 `LongRunAgent` 旧 API / `state_machine.py` / `workflow_manager.py`，
   保持 Aigis `daemon/gate.py` 兼容；未提交、未推送。
+
+### 2026-12-30 · 轮次自动归档（turn archive，可选记忆组件）
+
+- 新增 `turn_archive.py`：把「记忆路由」真正接成 LongRun 的轮次组件。
+  - `read_turn_slice()` 按 `transcript_path` 抽取本轮（start_line 之后）的
+    user 请求 / assistant 文本 / tool_use；不存 thinking / tool_result 原文。
+  - `find_turn_start_line()`：UserPromptSubmit 时本轮用户消息**已在 transcript**，
+    按 prompt 反查真正的本轮起点（修复「取当前行数会切空本轮」的语义缺陷）。
+  - `read_audit_entries()` 取本轮会话的 write/deny/yes/flash 审计；
+    `build_payload()` 压成「可交接审计记忆」：用户请求、Agent 可见回复、
+    工具调用、本轮文件改动（after_hash）、被拒操作、本轮授权、任务状态摘要。
+  - `archive()` 幂等（keywords 带 `turnkey:<会话哈希>:<轮次>`，先搜后写），
+    写 `type=turn` 记录（router `TYPE_PREFIXES` 新增 `"turn": "T"`）。
+  - `make_pending()` / `flush_pending()`：Stop 先把 pending 写进 session JSON，
+    归档失败只标 failed 不阻塞；下一轮 `do_begin_turn` 自动补档（含中断轮次），
+    `MAX_RETRY=2` 上限。
+- `longrun_hook.py`：
+  - `do_begin_turn(prompt=...)` 先 `_flush_pending_turn_archive()` 再推进轮次；
+    记录 `turn_prompt` 与 `turn_start_offset`（`find_turn_start_line`）。
+  - `handle_stop()` 去掉 `_HAS_TTS` 早退，先 `_record_turn_archive_pending()`
+    再 TTS；`handle_session_start()` 报告上轮未完成归档；`handle_user_prompt`
+    传递 `transcript_path` 并 `_remember_transcript_path`。
+  - 归档后端走 `LocalMemoryBackend(project_path=root)`（best-effort，缺失时跳过）。
+- `session_state.py`：session JSON 新增 `turn_archive` / `turn_start_offset` /
+  `transcript_path` / `turn_prompt`（`load_session` 自动 `setdefault` 兼容旧文件）。
+- `workflow_manager.py`：新增 `LongRunAgent.archive_turn()` 编程 API（插件式组件，
+  `longrun_hook` 与调用方共用同一套 `turn_archive` 实现）。
+- `longrun_install.py` 的 `MODULES` 与 `pyproject.toml` 的 py-modules 增加
+  `turn_archive`；`agent-memory-router-v2` 的 `TYPE_PREFIXES` 增加 `"turn": "T"`。
+- 新增 `tests/test_turn_archive.py`（15 个用例）；全量 `178 passed, 1 skipped`。
+- 备份：`.backups/20261230_turn-archive/`；问题记录：`BUG_DESCRIPTION.md`。

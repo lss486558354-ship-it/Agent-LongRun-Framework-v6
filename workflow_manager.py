@@ -1407,6 +1407,63 @@ class LongRunAgent:
             relates_to=relates_to,
         )
 
+    # -- 轮次自动归档（可选插件组件） ---------------------------------------
+
+    def archive_turn(
+        self,
+        *,
+        session_id: str = "",
+        turn_index: int = 0,
+        transcript_path: str | Path | None = None,
+        start_line: int = 0,
+        audit_path: str | Path | None = None,
+        note: str = "",
+    ) -> dict[str, Any] | None:
+        """归档一轮对话为 `type=turn` 的可交接审计记忆（可选组件）。
+
+        这是轮次自动归档的编程接口；`longrun_hook` 的 Stop / begin_turn
+        路径会调用同一套 `turn_archive` 实现。与 `checkpoint()` 的分工：
+
+        - `checkpoint()`：Agent 主动提交、走 state CAS → journal → archive 协议
+        - `archive_turn()`：轮次结束的 best-effort 归档，不动 state.json
+          的 `archive_pending`，只写可交接审计记忆（幂等：同轮只写一条）
+
+        归档内容：本轮用户请求、Agent 可见回复、工具调用摘要、审计中的
+        文件改动/授权/拒绝，以及当前任务状态摘要。无可归档内容返回 None。
+
+        Args:
+            session_id: 会话标识；为空时返回 None（没有会话无法幂等去重）。
+            turn_index: 轮次号。
+            transcript_path: 本轮 transcript 文件路径（可选）。
+            start_line: 本轮在 transcript 中的起始行（默认 0 = 从头）。
+            audit_path: `.longrun/<profile>/audit.jsonl` 路径，默认取
+                `<state_dir>/audit.jsonl`。
+            note: 附加备注（写进归档记录的「备注」段）。
+        """
+        if not str(session_id or "").strip() or int(turn_index or 0) <= 0:
+            return None
+        try:
+            import turn_archive
+        except Exception:  # noqa: BLE001 - 可选组件缺失时不影响框架
+            return None
+        task_state = self.store.load()
+        resolved_audit = (
+            Path(audit_path)
+            if audit_path is not None
+            else self.store.dir / "audit.jsonl"
+        )
+        return turn_archive.archive(
+            self.memory,
+            root=self.store.root,
+            session_id=str(session_id),
+            turn_index=int(turn_index),
+            transcript_path=str(transcript_path) if transcript_path else None,
+            start_line=int(start_line or 0),
+            audit_path=resolved_audit,
+            task_state=task_state,
+            note=note,
+        )
+
     # -- 查询 ---------------------------------------------------------------
 
     def status(self) -> dict[str, Any] | None:

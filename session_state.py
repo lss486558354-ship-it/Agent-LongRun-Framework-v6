@@ -345,6 +345,11 @@ class SessionStore:
             "active_lease": None,
             "pending_request": None,
             "flash": None,
+            # 轮次自动归档（LongRun 可选组件）：上一轮结束时的 pending 标记。
+            # None 表示无待归档；dict 形如 {"status","turn_index","retry_count",...}。
+            "turn_archive": None,
+            # 本轮的 transcript 起始偏移（字节/行位置），用于 Stop 时抽取本轮内容。
+            "turn_start_offset": None,
             "created_at": now_iso(),
             "updated_at": now_iso(),
         }
@@ -370,6 +375,8 @@ class SessionStore:
         data.setdefault("active_lease", None)
         data.setdefault("pending_request", None)
         data.setdefault("flash", None)
+        data.setdefault("turn_archive", None)
+        data.setdefault("turn_start_offset", None)
         return data
 
     def save_session(self, data: dict[str, Any]) -> None:

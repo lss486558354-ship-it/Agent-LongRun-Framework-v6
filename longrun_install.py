@@ -70,6 +70,8 @@ MODULES = (
     "memory_client.py",
     "readonly_fs_mcp.py",
     "tts.py",
+    # 轮次自动归档（可选组件）：hook 的 Stop/begin_turn 与 API 共用
+    "turn_archive.py",
 )
 
 # CLI → profile 名。profile 只允许 [A-Za-z0-9_.-]，见 state_machine._PROFILE_RE。
