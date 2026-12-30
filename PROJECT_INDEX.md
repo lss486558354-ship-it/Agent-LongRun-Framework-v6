@@ -436,3 +436,16 @@ python -m ruff check .
   授权后 allow、PowerShell 调 hook 被拒、审计记录 `<shell>`；全量
   `183 passed, 1 skipped`。
 - 备份：`.backups/20261230_powershell-write-gate/`。
+
+### 2026-12-30 · hook matcher 改为 `.*`（修复 PowerShell 仍不触发门禁）
+
+- 上一轮只把 `PowerShell` 加进 `WRITE_TOOLS`，但 `settings.json` 中 LongRun 的
+  PreToolUse / PostToolUse hook **matcher** 仍是
+  `Write|Edit|MultiEdit|NotebookEdit|Bash`。Claude Code 会在启动 hook 进程前
+  按 matcher 过滤工具名，`PowerShell` 调用根本到不了 hook → 门禁仍形同虚设。
+- `longrun_install.py`：`install_claude()` 的 PreToolUse / PostToolUse matcher
+  改为 `.*`（匹配所有工具，真正的写工具白名单由 hook 内部 `WRITE_TOOLS` 决定）。
+- 重装 hooks 后 `settings.json` 的 matcher 为 `.*`（`check_doc_modify.py` 条目保留）。
+- 新增测试 `test_install_claude_uses_wildcard_matcher`；全量 `184 passed, 1 skipped`。
+- 实测：修复后 PowerShell 调用会触发门禁并被拒绝（操作 `bash` 未在 allowed_ops 中）。
+- 注意：matcher 配置在会话启动时加载，**修复前已打开的会话需重启**才生效。

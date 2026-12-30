@@ -271,9 +271,12 @@ def install_claude() -> int:
 
     data = load_settings()
     hooks = data.setdefault("hooks", {})
+    # matcher 用 ".*" 匹配所有工具：Claude Code 会在启动 hook 进程前按 matcher
+    # 过滤工具名，写死 Write|Edit|...|Bash 会漏掉 Windows 的 PowerShell 等
+    # 新工具名（漏了就等于门禁失效）。真正的写工具白名单在 hook 内部 WRITE_TOOLS。
     entries = {
-        "PreToolUse": _hook_entry(cmd, "Write|Edit|MultiEdit|NotebookEdit|Bash"),
-        "PostToolUse": _hook_entry(cmd, "Write|Edit|MultiEdit|NotebookEdit|Bash"),
+        "PreToolUse": _hook_entry(cmd, ".*"),
+        "PostToolUse": _hook_entry(cmd, ".*"),
         "UserPromptSubmit": _hook_entry(cmd),
         # Stop 负责结束播报：「<项目名> 完成任务」。
         "Stop": _hook_entry(cmd),

@@ -245,3 +245,23 @@ def test_command_body_does_not_tell_model_to_run_hook():
     assert "printf" not in body
     assert "$ARGUMENTS" in body
     assert "--path" in body
+
+
+def test_install_claude_uses_wildcard_matcher(tmp_path, monkeypatch):
+    """PreToolUse / PostToolUse 必须匹配所有工具（含 Windows 的 PowerShell）。
+
+    Claude Code 在启动 hook 前按 matcher 过滤工具名；写死 Bash 的话
+    PowerShell 调用根本不会触发 hook，门禁等于没有。真正的白名单在
+    hook 内部的 WRITE_TOOLS。
+    """
+    monkeypatch.setattr(longrun_install, "STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(longrun_install, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setattr(longrun_install, "COMMANDS_DIR", tmp_path / "commands")
+    longrun_install.SETTINGS_PATH.write_text("{}", encoding="utf-8")
+    longrun_install.install_claude()
+    data = json.loads(longrun_install.SETTINGS_PATH.read_text(encoding="utf-8"))
+    for event in ("PreToolUse", "PostToolUse"):
+        entries = data["hooks"][event]
+        assert entries, f"{event} 未安装"
+        assert entries[-1].get("matcher") == ".*"
+        assert "hook.cmd" in entries[-1]["hooks"][0]["command"]
