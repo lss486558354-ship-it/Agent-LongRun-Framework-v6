@@ -4,7 +4,7 @@
 Agent 在本仓库工作，或使用本框架执行任务时，必须遵守以下规则。
 
 细则：`rules/00-entry.md`、`rules/01-memory-first.md`、`rules/02-checkpoint-archive.md`、`rules/03-execution-boundary.md`
-技能：`skills/auto-dev-workflow/SKILL.md`
+技能：`skills/auto-dev-workflow/SKILL.md`、`skills/goal-oriented/SKILL.md`
 架构：`README.md`
 
 ## 项目边界（v0.4）
@@ -32,6 +32,34 @@ Agent 在本仓库工作，或使用本框架执行任务时，必须遵守以�
 
 v4 的 `checkpoint()` 已封装这个顺序：CAS 前不写记忆，CAS 后写 journal、
 再写 memory。归档失败会抛 `CheckpointArchiveError`，不返回断点文本。
+
+## 目标导向（goal）
+
+**目标不是一句话，而是多轮只读对齐对话沉淀出的精确导向**，固化在
+`<state_dir>/goal.json`（`<项目根>/.longrun/<profile>/goal.json`）：
+
+```text
+aligning（只读对齐，多轮） → active（已固化） → achieved（全部验收 done）
+```
+
+- **aligning**：模型每轮回复末尾输出 `【对齐结论】` 块（`- 结论` 每行一条，只写
+  用户确认过的）；Stop hook 自动追加进 `decisions`（带 `session_id + turn_index`），
+  `UserPromptSubmit` 每轮回灌已确认结论。对齐阶段不要求复核、不产生写权限
+- **固化**：用户确认完整导向后，模型输出 `【目标固化】` 块（`导向：` 多行 /
+  `约束：` / `验收：` 逐条可验证），或用户 `/longrun-goal set|freeze`；
+  Stop hook 校验（缺导向/缺验收/占位符 → 拦截）后 `phase → active`
+- **active**：每轮注入完整精确导向 + 全部对齐结论 + 约束 + 验收清单
+  （`render_brief`）。本轮回复末尾必须输出 `【目标复核】` 块，逐条覆盖所有
+  验收项、`done` 必须带可复现证据；缺块/缺条目/缺证据 → Stop hook
+  `decision=block` 拦截（不归档不播报；`stop_hook_active` 只拦一次防死循环）
+- **防偷换**：固化后模型输出 `【目标固化】` 改写导向/增删验收项会被拦截；
+  复核只能更新 `status + evidence`，不能改文字、不能加条；变更只能由用户
+  `/longrun-goal add|reopen|set|clear` 或 `LongRunAgent` API 完成
+- 全部验收 `done` → `achieved`，Stop 不再拦截
+- turn archive 会带上「目标与验收清单」段（精确导向 / 对齐结论 / 验收状态）
+- API：`LongRunAgent.set_goal / get_goal / check_goal / add_goal_criterion /
+  add_alignment_decision / freeze_goal / clear_goal / render_goal_brief`；
+  CLI：`agent-longrun goal show|set|add|check|reopen|freeze|clear`
 
 ## 执行顺序（不可调换）
 
@@ -128,3 +156,6 @@ start_task
 - 把一次 `enable_writes()` 当成持久开关，跨轮次继续写
 - 把 A 项目的状态与 B 项目的记忆混在一起
 - 用量化描述代替可验证结果（「基本完成」不算完成）
+- 把目标写成一句话 / 标题，丢掉多轮只读对齐得出的精确导向
+- 固化后偷换导向、删除或弱化验收项，或在【目标复核】里漏条目、虚报 done、编造证据
+- 上下文压缩后凭聊天记忆重述目标（应以 hook 回灌的 brief / `goal.json` 为准）

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -114,7 +115,96 @@ def build_parser() -> argparse.ArgumentParser:
         default="claude",
         help="目标 CLI，默认 claude；all 表示全部",
     )
+
+    goal_cmd = sub.add_parser(
+        "goal",
+        help="目标导向：设置/查看/勾选 精确导向与验收清单（goal.json）",
+    )
+    goal_cmd.add_argument(
+        "action",
+        nargs="?",
+        default="show",
+        choices=("show", "set", "add", "check", "reopen", "clear", "freeze"),
+    )
+    goal_cmd.add_argument("args", nargs="*", help="目标正文 / 验收项编号 / 证据")
+    goal_cmd.add_argument("-r", "--root", default=".", help="项目根，默认当前目录")
+    goal_cmd.add_argument("--profile", default=None, help="状态隔离键（默认 LONGRUN_PROFILE）")
+    goal_cmd.add_argument(
+        "--criterion",
+        action="append",
+        default=[],
+        help="set 时的验收标准（可重复）",
+    )
+    goal_cmd.add_argument(
+        "--constraint",
+        action="append",
+        default=[],
+        help="set 时的约束 / 非目标（可重复）",
+    )
     return parser
+
+
+def _run_goal(args: argparse.Namespace) -> int:
+    """`agent-longrun goal ...`：目标导向的 CLI 入口。"""
+    _utf8_console()
+    import goal as goal_mod
+    from state_machine import StateStore
+
+    root = Path(args.root).expanduser().resolve()
+    profile = args.profile or (os.environ.get("LONGRUN_PROFILE") or "").strip() or None
+    sdir = StateStore(root, profile=profile).dir
+    try:
+        if args.action == "show":
+            goal = goal_mod.load_goal(sdir)
+            if goal is None:
+                print("尚无目标：agent-longrun goal set <精确导向> --criterion <验收> ...")
+                return 0
+            print(goal_mod.render_brief(goal))
+            return 0
+        if args.action == "set":
+            direction = " ".join(args.args).strip()
+            goal = goal_mod.set_goal(
+                sdir,
+                direction,
+                list(args.criterion),
+                list(args.constraint),
+                source={"via": "cli"},
+            )
+            print(goal_mod.render_brief(goal))
+            return 0
+        if args.action == "add":
+            text = " ".join(args.args).strip()
+            goal = goal_mod.add_criterion(sdir, text)
+            print(goal_mod.render_brief(goal))
+            return 0
+        if args.action == "check":
+            if not args.args:
+                print("用法：agent-longrun goal check <A1> <证据>", file=sys.stderr)
+                return 2
+            cid = args.args[0]
+            evidence = " ".join(args.args[1:]).strip()
+            goal = goal_mod.mark_criterion(sdir, cid, "done", evidence)
+            print(goal_mod.render_brief(goal))
+            return 0
+        if args.action == "reopen":
+            if not args.args:
+                print("用法：agent-longrun goal reopen <A1>", file=sys.stderr)
+                return 2
+            goal = goal_mod.mark_criterion(sdir, args.args[0], "pending")
+            print(goal_mod.render_brief(goal))
+            return 0
+        if args.action == "freeze":
+            goal = goal_mod.freeze_goal(sdir, source={"via": "cli"})
+            print(goal_mod.render_brief(goal))
+            return 0
+        if args.action == "clear":
+            removed = goal_mod.clear_goal(sdir)
+            print("已清除目标" if removed else "当前没有目标")
+            return 0
+    except goal_mod.GoalError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        return 1
+    return 2
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -123,6 +213,8 @@ def main(argv: list[str] | None = None) -> int:
         import longrun_install
 
         return longrun_install.main([args.action, "--cli", args.cli])
+    if args.command == "goal":
+        return _run_goal(args)
     if args.command in (None, "demo"):
         try:
             return run_demo()

@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import goal as goal_mod
 from state_machine import now_iso
 
 TURN_TYPE = "turn"
@@ -261,8 +262,13 @@ def build_payload(
     task_state: Any = None,
     note: str = "",
     archived_at: str | None = None,
+    goal: dict[str, Any] | None = None,
 ) -> dict[str, str] | None:
-    """把一轮切片 + 审计压成可交接审计记忆；无可归档内容返回 None。"""
+    """把一轮切片 + 审计压成可交接审计记忆；无可归档内容返回 None。
+
+    `goal` 非空时额外写入「目标与验收清单」段（精确导向 / 对齐结论 / 验收状态），
+    让交接记忆不止是流水，还带目标与逐条验收现状。
+    """
     user_prompts = list(slice_data.get("user_prompts") or [])
     assistant_texts = list(slice_data.get("assistant_texts") or [])
     tool_calls = list(slice_data.get("tool_calls") or [])
@@ -299,6 +305,9 @@ def build_payload(
                 lines.append(f"- 下一步：{task_state.next_step}")
         except Exception:  # noqa: BLE001
             pass
+
+    if goal:
+        lines.extend(goal_mod.render_archive_lines(goal))
 
     lines.append("")
     lines.append("## 用户请求")
@@ -394,6 +403,7 @@ def archive(
     task_state: Any = None,
     note: str = "",
     prompt: str = "",
+    goal: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """归档一轮；同一 turnkey 已存在时直接复用。无可归档内容返回 None。"""
     key = turn_key(session_id, turn_index)
@@ -432,6 +442,7 @@ def archive(
         audit_entries=audit_entries,
         task_state=task_state,
         note=note,
+        goal=goal,
     )
     if payload is None:
         return None
@@ -491,6 +502,7 @@ def flush_pending(
     *,
     audit_path: str | os.PathLike[str] | None = None,
     task_state: Any = None,
+    goal: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """补档 session 里尚未完成的轮次归档（best-effort）。
 
@@ -526,6 +538,7 @@ def flush_pending(
                 audit_path=audit_path,
                 task_state=task_state,
                 prompt=prompt,
+                goal=goal,
             )
         except Exception as exc:  # noqa: BLE001 - 归档失败绝不阻断主流程
             last_error = f"{type(exc).__name__}: {exc}"[:300]

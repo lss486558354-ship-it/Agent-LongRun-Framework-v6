@@ -257,6 +257,7 @@ def test_install_claude_uses_wildcard_matcher(tmp_path, monkeypatch):
     monkeypatch.setattr(longrun_install, "STATE_DIR", tmp_path / "state")
     monkeypatch.setattr(longrun_install, "SETTINGS_PATH", tmp_path / "settings.json")
     monkeypatch.setattr(longrun_install, "COMMANDS_DIR", tmp_path / "commands")
+    monkeypatch.setattr(longrun_install, "SKILLS_DIR", tmp_path / "skills")
     longrun_install.SETTINGS_PATH.write_text("{}", encoding="utf-8")
     longrun_install.install_claude()
     data = json.loads(longrun_install.SETTINGS_PATH.read_text(encoding="utf-8"))
@@ -265,3 +266,8 @@ def test_install_claude_uses_wildcard_matcher(tmp_path, monkeypatch):
         assert entries, f"{event} 未安装"
         assert entries[-1].get("matcher") == ".*"
         assert "hook.cmd" in entries[-1]["hooks"][0]["command"]
+    # goal-oriented skill 装到用户级 skills 目录
+    assert (tmp_path / "skills" / "goal-oriented" / "SKILL.md").is_file()
+    assert "longrun-goal" in [
+        p.stem for p in (tmp_path / "commands").glob("*.md")
+    ]

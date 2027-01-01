@@ -1452,6 +1452,13 @@ class LongRunAgent:
             if audit_path is not None
             else self.store.dir / "audit.jsonl"
         )
+        goal_doc = None
+        try:
+            import goal as goal_mod
+
+            goal_doc = goal_mod.load_goal(self.store.dir)
+        except Exception:  # noqa: BLE001 - 目标不可读时仍归档，只是不带清单段
+            goal_doc = None
         return turn_archive.archive(
             self.memory,
             root=self.store.root,
@@ -1462,7 +1469,98 @@ class LongRunAgent:
             audit_path=resolved_audit,
             task_state=task_state,
             note=note,
+            goal=goal_doc,
         )
+
+    # -- 目标导向（goal）API  -------------------------------------------------
+
+    def set_goal(
+        self,
+        direction: str,
+        criteria: Iterable[str] | str,
+        constraints: Iterable[str] | None = None,
+    ) -> dict[str, Any]:
+        """固化精确导向与验收清单到 `<state_dir>/goal.json`（phase=active）。
+
+        与模型输出块（【目标固化】）不同：API 是显式的用户/调用方操作，
+        可以在任何阶段重设目标。验收项自动编号 A1..An，初始 pending。
+        """
+        import goal as goal_mod
+
+        state = self.store.load()
+        return goal_mod.set_goal(
+            self.store.dir,
+            direction,
+            criteria,
+            constraints,
+            phase=goal_mod.PHASE_ACTIVE,
+            source={"via": "api"},
+            task_id=(state.task_id if state is not None else ""),
+        )
+
+    def get_goal(self) -> dict[str, Any] | None:
+        """读取当前目标（无目标返回 None）。"""
+        import goal as goal_mod
+
+        return goal_mod.load_goal(self.store.dir)
+
+    def check_goal(
+        self,
+        criterion_id: str,
+        evidence: str = "",
+        *,
+        done: bool = True,
+    ) -> dict[str, Any]:
+        """勾选（done=True）或重置（done=False）一条验收项；done 必须带证据。"""
+        import goal as goal_mod
+
+        return goal_mod.mark_criterion(
+            self.store.dir,
+            criterion_id,
+            "done" if done else "pending",
+            evidence,
+        )
+
+    def add_goal_criterion(self, text: str) -> dict[str, Any]:
+        """向当前目标追加一条验收标准（A 编号自动递增）。"""
+        import goal as goal_mod
+
+        return goal_mod.add_criterion(self.store.dir, text)
+
+    def add_alignment_decision(
+        self,
+        text: str,
+        *,
+        session_id: str = "",
+        turn_index: int = 0,
+    ) -> tuple[dict[str, Any], list[str]]:
+        """追加一条对齐结论（aligning 阶段）；固化后拒绝。"""
+        import goal as goal_mod
+
+        return goal_mod.add_decisions(
+            self.store.dir,
+            [text],
+            session_id=session_id,
+            turn_index=turn_index,
+        )
+
+    def freeze_goal(self) -> dict[str, Any]:
+        """把对齐草稿（decisions / 草稿导向）固化为 active。"""
+        import goal as goal_mod
+
+        return goal_mod.freeze_goal(self.store.dir, source={"via": "api"})
+
+    def clear_goal(self) -> bool:
+        """删除 goal.json（清除目标与验收清单）。"""
+        import goal as goal_mod
+
+        return goal_mod.clear_goal(self.store.dir)
+
+    def render_goal_brief(self) -> str:
+        """返回可直接注入上下文的 goal brief（无目标返回空串）。"""
+        import goal as goal_mod
+
+        return goal_mod.render_brief(goal_mod.load_goal(self.store.dir))
 
     # -- 查询 ---------------------------------------------------------------
 

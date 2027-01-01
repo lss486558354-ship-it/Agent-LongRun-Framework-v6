@@ -624,6 +624,12 @@ def _flush_pending_turn_archive(
         state = load_canonical_state(root)
     except Exception:  # noqa: BLE001
         state = None
+    try:
+        import goal as goal_mod
+
+        goal_doc = goal_mod.load_goal(state_dir(root))
+    except Exception:  # noqa: BLE001 - 目标不可读时仍归档，只是不带清单段
+        goal_doc = None
     with contextlib.suppress(Exception):
         turn_archive.flush_pending(
             root,
@@ -632,6 +638,7 @@ def _flush_pending_turn_archive(
             memory,
             audit_path=_turn_archive_audit_path(root),
             task_state=state,
+            goal=goal_doc,
         )
 
 
@@ -669,6 +676,273 @@ def _record_turn_archive_pending(
 
     # 立即尝试归档；失败由 flush 逻辑保留 pending，下轮补档。
     _flush_pending_turn_archive(root, ident, store)
+
+
+# ---------------------------------------------------------------------------
+# 目标导向（goal）：上下文回灌、/longrun-goal、Stop 目标门禁
+# ---------------------------------------------------------------------------
+
+GOAL_PROTOCOL_HINT = (
+    "目标导向（goal）：长任务先只读对齐——把本轮用户确认的结论写成【对齐结论】块"
+    "（每行一条 `- 结论`）；用户确认完整导向后输出【目标固化】块"
+    "（导向：多行精确导向 / 约束： / 验收：逐条可验证）冻结目标；"
+    "固化后每轮回复末尾必须输出【目标复核】逐条核对，缺块会被 Stop hook 拦截。"
+    "查看/修改：/longrun-goal"
+)
+
+
+def _goal_brief(root: Path) -> str:
+    """读取当前目标并渲染成上下文 brief；无目标 / 损坏返回空串。"""
+    try:
+        import goal as goal_mod
+
+        return goal_mod.render_brief(goal_mod.load_goal(state_dir(root)))
+    except Exception:  # noqa: BLE001 - 目标读取失败不阻断主流程
+        return ""
+
+
+def _with_goal_brief(root: Path, text: str) -> str:
+    brief = _goal_brief(root)
+    if not brief:
+        return text
+    return f"{text}\n\n{brief}" if text else brief
+
+
+def _session_turn(root: Path, ident: SessionIdentity | None) -> int:
+    if ident is None:
+        return 0
+    try:
+        store = SessionStore(state_dir(root))
+        with store.locked(ident.session_key):
+            sess = store.load_session(ident)
+        return int(sess.get("turn_index") or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _goal_task_id(root: Path) -> str:
+    try:
+        st = load_state(root)
+        return str((st or {}).get("task_id") or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _goal_stop_gate(
+    root: Path,
+    ident: SessionIdentity | None,
+    payload: dict[str, Any],
+) -> str | None:
+    """Stop 目标门禁：非空返回表示要拦截结束（输出 decision=block）。
+
+    - aligning：吸收【对齐结论】；【目标固化】合格则固化（active），不合格拦截一次
+    - active：必须含合格【目标复核】（逐条覆盖 + done 带证据）；
+      模型用【目标固化】改写已固化目标 → 拦截
+    - achieved：不拦截
+    没有 goal / 没有 transcript → 跳过（写入审计，不阻塞）。
+    """
+    try:
+        import goal as goal_mod
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        sdir = state_dir(root)
+        goal = goal_mod.load_goal(sdir)
+    except Exception:  # noqa: BLE001
+        return None
+    transcript_path = payload.get("transcript_path")
+    if not transcript_path and ident is not None:
+        try:
+            store = SessionStore(sdir)
+            with store.locked(ident.session_key):
+                sess = store.load_session(ident)
+            transcript_path = sess.get("transcript_path")
+        except Exception:  # noqa: BLE001
+            transcript_path = None
+    if not transcript_path:
+        if goal is not None:
+            _audit(root, "goal_review", "Stop 缺少 transcript，无法核验目标复核，跳过")
+        return None
+    turn = _session_turn(root, ident)
+    session_id = (
+        ident.session_id if ident is not None else str(payload.get("session_id") or "")
+    )
+    retry_guard = bool(payload.get("stop_hook_active"))
+    reply = goal_mod.last_assistant_text(str(transcript_path))
+
+    if goal is None or goal.get("phase") == goal_mod.PHASE_ALIGNING:
+        decisions = goal_mod.parse_alignment_block(reply)
+        if decisions:
+            try:
+                goal, added = goal_mod.add_decisions(
+                    sdir,
+                    decisions,
+                    session_id=session_id,
+                    turn_index=turn,
+                    task_id=_goal_task_id(root),
+                )
+                if added:
+                    _audit(
+                        root,
+                        "goal_decision",
+                        f"吸收对齐结论 {','.join(added)}",
+                        turn=turn,
+                    )
+            except Exception:  # noqa: BLE001 - 已固化/损坏时不吸收
+                goal = goal_mod._load_or_none(sdir)
+        present, parsed, err = goal_mod.parse_freeze_block(reply)
+        if present:
+            if err or parsed is None:
+                if retry_guard:
+                    return None
+                return goal_mod.render_stop_block(
+                    goal, kind="freeze", issues=[err or "格式不合格"]
+                )
+            try:
+                frozen = goal_mod.freeze_goal(
+                    sdir,
+                    direction=parsed["direction"],
+                    criteria=parsed["criteria"],
+                    constraints=parsed["constraints"],
+                    source={"session_id": session_id, "turn_index": turn},
+                    task_id=_goal_task_id(root),
+                )
+            except Exception as exc:  # noqa: BLE001
+                if retry_guard:
+                    return None
+                return goal_mod.render_stop_block(
+                    goal, kind="freeze", issues=[str(exc)]
+                )
+            _audit(
+                root,
+                "goal_freeze",
+                f"目标固化：{len(frozen.get('criteria') or [])} 条验收",
+                turn=turn,
+            )
+        return None
+
+    if goal.get("phase") == goal_mod.PHASE_ACHIEVED:
+        return None
+
+    # active：模型输出【目标固化】不能改写已固化目标
+    rewrite_present, rewrite_parsed, _rewrite_err = goal_mod.parse_freeze_block(reply)
+    if rewrite_present and rewrite_parsed is not None:
+        if retry_guard:
+            return None
+        _audit(root, "goal_rewrite", "拦截模型改写已固化目标", turn=turn)
+        return goal_mod.render_stop_block(goal, kind="rewrite")
+
+    parsed_review = goal_mod.parse_review_text(reply)
+    if parsed_review is None:
+        issues = ["回复末尾缺少【目标复核】块"]
+    else:
+        issues = goal_mod.validate_review(goal, parsed_review)
+    if issues:
+        if retry_guard:
+            _audit(
+                root,
+                "goal_review",
+                "Stop 复检仍不合格，放行：" + "；".join(issues),
+                turn=turn,
+            )
+            return None
+        return goal_mod.render_stop_block(goal, kind="review", issues=issues)
+    updated = goal_mod.apply_review(sdir, parsed_review, turn_index=turn)
+    crits = updated.get("criteria") or []
+    done = sum(1 for c in crits if c.get("status") == "done")
+    _audit(
+        root,
+        "goal_review",
+        f"目标复核通过：{done}/{len(crits)} 完成（{updated.get('phase')}）",
+        turn=turn,
+    )
+    return None
+
+
+def do_goal(root: Path, rest: str, *, turn: int = 0) -> str:
+    """处理 /longrun-goal 命令：查看 / 固化 / 追加结论 / 勾选 / 清除。"""
+    try:
+        import goal as goal_mod
+    except Exception as exc:  # noqa: BLE001
+        return f"❌ LongRun 目标组件不可用：{type(exc).__name__}: {exc}"
+    sdir = state_dir(root)
+    try:
+        action, data = goal_mod.parse_command(rest)
+        if action == "error":
+            return f"❌ LongRun 目标：{data.get('message')}"
+        if action == "show":
+            goal = goal_mod.load_goal(sdir)
+            if goal is None:
+                return (
+                    "ℹ️ LongRun：尚未设置目标。\n"
+                    "用 /longrun-goal set 固化精确导向（分节：导向：/ 约束：/ 验收：）；"
+                    "或先只读对齐，由模型输出【对齐结论】/【目标固化】块。"
+                )
+            return goal_mod.render_brief(goal)
+        if action == "clear":
+            removed = goal_mod.clear_goal(sdir)
+            _audit(root, "goal_clear", "清除目标与验收清单", turn=turn)
+            return (
+                "✅ LongRun：已清除目标与验收清单。"
+                if removed
+                else "ℹ️ LongRun：当前没有目标。"
+            )
+        if action == "set":
+            goal = goal_mod.set_goal(
+                sdir,
+                data["direction"],
+                data["criteria"],
+                data.get("constraints") or [],
+                source={"via": "user_command"},
+                task_id=_goal_task_id(root),
+            )
+            _audit(
+                root,
+                "goal_set",
+                f"用户设置目标：{len(goal.get('criteria') or [])} 条验收",
+                turn=turn,
+            )
+            return "✅ LongRun 目标已固化：\n\n" + goal_mod.render_brief(goal)
+        if action == "freeze":
+            goal = goal_mod.freeze_goal(
+                sdir,
+                source={"via": "user_command"},
+                task_id=_goal_task_id(root),
+            )
+            _audit(root, "goal_freeze", "用户固化对齐草稿", turn=turn)
+            return "✅ LongRun 目标已固化：\n\n" + goal_mod.render_brief(goal)
+        if action == "decision":
+            goal, added = goal_mod.add_decisions(
+                sdir,
+                [data["text"]],
+                session_id="user",
+                turn_index=turn,
+                task_id=_goal_task_id(root),
+            )
+            _audit(root, "goal_decision", "用户追加对齐结论", turn=turn)
+            label = f"已追加 {','.join(added)}" if added else "结论已存在（未重复追加）"
+            return f"✅ LongRun 对齐结论{label}：\n\n" + goal_mod.render_brief(goal)
+        if action == "add":
+            goal = goal_mod.add_criterion(sdir, data["text"])
+            new_id = (goal.get("criteria") or [{}])[-1].get("id")
+            _audit(root, "goal_add", f"用户新增验收项 {new_id}", turn=turn)
+            return f"✅ LongRun 已新增验收项 {new_id}：\n\n" + goal_mod.render_brief(goal)
+        if action == "done":
+            goal = goal_mod.mark_criterion(sdir, data["id"], "done", data["evidence"])
+            _audit(root, "goal_check", f"用户勾选完成 {data['id']}", turn=turn)
+            return f"✅ LongRun {data['id']} 已标记完成：\n\n" + goal_mod.render_brief(goal)
+        if action == "reopen":
+            goal = goal_mod.mark_criterion(sdir, data["id"], "pending")
+            _audit(root, "goal_reopen", f"用户重置 {data['id']} 为 pending", turn=turn)
+            return (
+                f"✅ LongRun {data['id']} 已重置为 pending：\n\n"
+                + goal_mod.render_brief(goal)
+            )
+        return f"❌ LongRun 目标：未知操作 {action}"
+    except goal_mod.GoalError as exc:
+        return f"❌ LongRun 目标：{exc}"
+    except Exception as exc:  # noqa: BLE001
+        return f"❌ LongRun 目标操作失败：{type(exc).__name__}: {exc}"
 
 
 def _ensure_active_task(root: Path) -> tuple[dict[str, Any] | None, str | None]:
@@ -1796,23 +2070,40 @@ def _say_received(root: Path, ident: SessionIdentity | None = None) -> None:
 
 
 def handle_stop(payload: dict[str, Any]) -> int:
-    """本轮结束：轮次自动归档（可选组件）+ TTS 播报。
+    """本轮结束：目标门禁 → 轮次自动归档（可选组件）→ TTS 播报。
 
+    目标门禁优先：goal 未达成且本轮回复不合格时直接 `decision=block` 拦截，
+    不归档不播报（等模型补完再 Stop）。
     轮次归档 best-effort：先把 pending 写进 session JSON，再尝试归档；
     失败只保留 pending/failed，由下一轮 `do_begin_turn` 补档，绝不阻塞结束。
     """
+    root: Path | None = None
+    ident = None
     try:
         root = project_root(payload)
         sdir = state_dir(root)
         ident = session_state.resolve_session_identity(payload, sdir)
-        if ident is not None:
+    except Exception:  # noqa: BLE001
+        root = None
+        ident = None
+    if root is not None:
+        try:
+            block = _goal_stop_gate(root, ident, payload)
+        except Exception:  # noqa: BLE001 - 门禁计算失败不能阻断结束
+            block = None
+        if block:
+            _write({"decision": "block", "reason": block})
+            return 0
+    try:
+        if root is not None and ident is not None:
             _record_turn_archive_pending(root, ident, payload)
     except Exception:  # noqa: BLE001 - 归档失败不能阻断结束
         pass
     if not _HAS_TTS:
         return 0
     try:
-        root = project_root(payload)
+        if root is None:
+            return 0
         state = load_state(root)
         summary = ""
         if state is not None:
@@ -1842,18 +2133,25 @@ def handle_user_prompt(payload: dict[str, Any]) -> int:
     if not head.startswith("/"):
         do_begin_turn(actor, actor, ident, transcript_path=transcript_path, prompt=prompt)
         _say_received(actor, ident)
+        brief = _goal_brief(actor)
+        if brief:
+            emit_context(brief)
         return 0
     command_words = (
         "/yes",
         "/no",
         "/longrun-init",
         "/longrun-flash",
+        "/longrun-goal",
         "/longrun-off",
     )
     is_config = head.startswith("/tts-")
     if head not in command_words and not is_config:
         do_begin_turn(actor, actor, ident, transcript_path=transcript_path, prompt=prompt)
         _say_received(actor, ident)
+        brief = _goal_brief(actor)
+        if brief:
+            emit_context(brief)
         return 0
 
     try:
@@ -1866,7 +2164,7 @@ def handle_user_prompt(payload: dict[str, Any]) -> int:
                     )
                     return 0
                 text = do_yes(actor, "", actor, ident, {"from_pending": True})
-                emit_context(text + _cross_note(actor, actor))
+                emit_context(_with_goal_brief(actor, text + _cross_note(actor, actor)))
                 return 0
             opts, err = parse_yes_args(rest.strip(), actor)
             if err or opts is None:
@@ -1883,7 +2181,7 @@ def handle_user_prompt(payload: dict[str, Any]) -> int:
                 )
                 return 0
             text = do_yes(target, opts.get("reason") or "", actor, ident, opts)
-            emit_context(text + _cross_note(target, actor))
+            emit_context(_with_goal_brief(actor, text + _cross_note(target, actor)))
 
         elif head == "/no":
             target, _ = parse_target(rest.strip(), actor)
@@ -1911,6 +2209,9 @@ def handle_user_prompt(payload: dict[str, Any]) -> int:
                 )
                 return 0
             emit_context(do_flash(target, opts, actor, ident) + _cross_note(target, actor))
+
+        elif head == "/longrun-goal":
+            emit_context(do_goal(actor, rest.strip(), turn=_session_turn(actor, ident)))
 
         elif head.startswith("/tts"):
             target, _ = parse_target(rest.strip(), actor)
@@ -1953,17 +2254,23 @@ def handle_session_start(payload: dict[str, Any]) -> int:
                     f"\n（上轮 turn {pending.get('turn_index')} 的归档未完成："
                     f"{pending.get('status')}，下一轮开始时自动补档）"
                 )
+            brief = _goal_brief(root)
+            extra = ("\n\n" + brief) if brief else ("\n\n" + GOAL_PROTOCOL_HINT)
             emit_context(
                 f"LongRun：{state_text} / 当前会话只读（turn {turn}，"
                 f"session {ident.session_id}）。写操作会先被拒绝并给出待批准请求："
                 "发送 /yes 批准本轮；也可 /yes --path <项目内路径> 预授权或 /longrun-flash。"
-                + pending_text,
+                + pending_text
+                + extra,
                 event="SessionStart",
             )
         else:
+            brief = _goal_brief(root)
+            extra = ("\n\n" + brief) if brief else ("\n\n" + GOAL_PROTOCOL_HINT)
             emit_context(
                 f"LongRun：{state_text} / 无法识别当前会话，"
-                "写操作将按 fail-closed 拒绝。",
+                "写操作将按 fail-closed 拒绝。"
+                + extra,
                 event="SessionStart",
             )
     except Exception:  # noqa: BLE001

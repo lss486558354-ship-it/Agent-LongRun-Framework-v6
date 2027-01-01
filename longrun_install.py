@@ -28,6 +28,7 @@ from pathlib import Path
 
 SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
 COMMANDS_DIR = Path.home() / ".claude" / "commands"
+SKILLS_DIR = Path.home() / ".claude" / "skills"
 CODEX_CONFIG = Path.home() / ".codex" / "config.toml"
 
 
@@ -72,6 +73,8 @@ MODULES = (
     "tts.py",
     # 轮次自动归档（可选组件）：hook 的 Stop/begin_turn 与 API 共用
     "turn_archive.py",
+    # 目标导向（goal）：目标/对齐结论/验收清单的持久化与块解析
+    "goal.py",
 )
 
 # CLI → profile 名。profile 只允许 [A-Za-z0-9_.-]，见 state_machine._PROFILE_RE。
@@ -117,6 +120,16 @@ COMMANDS: dict[str, tuple[str, str, str]] = {
         "/longrun-off [-r <项目>]",
         "关闭当前会话的 flash 模式，回到「每次写入都需要 `/yes`」。\n\n"
         "只关闭本会话的 flash，不影响当前轮的 `/yes` 租约。",
+    ),
+    "longrun-goal": (
+        "LongRun 目标导向：查看 / 固化目标与验收清单 / 追加对齐结论",
+        "/longrun-goal [show | set <分节正文> | freeze | decision <结论> | add <验收> | done <A1> <证据> | reopen <A1> | clear]",
+        "目标不是一句话，而是多轮只读对齐沉淀出的精确导向，固化在 `<项目根>/.longrun/<profile>/goal.json`。\n\n"
+        "- `set` 正文用分节格式：`导向：`（多行精确导向）/ `约束：`（每行一条）/ `验收：`（每行一条可验证标准）\n"
+        "- 只读对齐阶段：模型每轮在回复末尾输出【对齐结论】块，Stop hook 自动累积进 `decisions`（带轮次溯源），并对每轮回灌\n"
+        "- 用户确认完整导向后：模型输出【目标固化】块（导向/约束/验收）或用户 `/longrun-goal set|freeze` 固化\n"
+        "- 固化后每轮回复末尾必须有【目标复核】块，逐条覆盖所有验收项、done 必须带证据；缺块/缺条目/缺证据会被 Stop hook 拦截\n"
+        "- 固化后模型不能改写导向或增删验收项；变更只能用 `/longrun-goal add|reopen|set|clear`",
     ),
 }
 
@@ -295,6 +308,14 @@ def install_claude() -> int:
             _command_body(name, launcher), encoding="utf-8"
         )
     print(f"✅ 已生成 {len(COMMANDS)} 个 slash command")
+
+    # 目标导向 skill 装到用户级 ~/.claude/skills，让每个项目会话都能加载
+    skill_src = package_dir() / "skills" / "goal-oriented" / "SKILL.md"
+    if skill_src.is_file():
+        skill_dst_dir = SKILLS_DIR / "goal-oriented"
+        skill_dst_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(skill_src, skill_dst_dir / "SKILL.md")
+        print("✅ 已安装 goal-oriented skill（~/.claude/skills/goal-oriented）")
     return 0
 
 
@@ -405,6 +426,9 @@ def uninstall(cli: str = "all") -> int:
                 path = COMMANDS_DIR / f"{name}.md"
                 if path.is_file():
                     path.unlink()
+            skill_dir = SKILLS_DIR / "goal-oriented"
+            if skill_dir.is_dir():
+                shutil.rmtree(skill_dir, ignore_errors=True)
             print("✅ 已移除 Claude Code 门禁")
         elif target == "codex" and CODEX_CONFIG.is_file():
             print("ℹ️ Codex：请手动删除 config.toml 中的 LongRun PreToolUse 块")

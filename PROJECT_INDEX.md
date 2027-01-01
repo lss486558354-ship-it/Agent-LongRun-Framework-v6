@@ -449,3 +449,58 @@ python -m ruff check .
 - 新增测试 `test_install_claude_uses_wildcard_matcher`；全量 `184 passed, 1 skipped`。
 - 实测：修复后 PowerShell 调用会触发门禁并被拒绝（操作 `bash` 未在 allowed_ops 中）。
 - 注意：matcher 配置在会话启动时加载，**修复前已打开的会话需重启**才生效。
+
+### 2027-01-01 · 目标导向（goal）：多轮只读对齐 → 精确导向固化 → Stop 目标门禁
+
+- 新增 `goal.py`：目标持久化到 `<state_dir>/goal.json`（`phase`: `aligning` /
+  `active` / `achieved`；`direction` 多行精确导向；`constraints`；`decisions`
+  对齐结论带 `session_id + turn_index` 溯源；`criteria` 验收清单 `A1..An` 带
+  `status/evidence`；`source`；`last_review`；`revision`）。
+  - 目标不是一句话，而是多轮只读对齐沉淀出的精确导向
+  - `parse_alignment_block` / `parse_freeze_block` / `parse_review_text` 解析模型
+    回复末尾的【对齐结论】/【目标固化】/【目标复核】块；占位符 `<...>` 与模板
+    `done|pending` 行不算有效内容
+  - `validate_review`：逐条覆盖所有 A 编号 + `done` 必须带证据；`apply_review`
+    只回写 status/evidence，不改文字不加条
+  - `render_brief`（按 phase 渲染注入上下文）、`render_stop_block`、
+    `render_archive_lines`；`parse_command` / `parse_goal_body` 解析 `/longrun-goal`
+- `longrun_hook.py`：
+  - 回灌：普通 UserPromptSubmit（含未知斜杠消息）与 `/yes` 结果追加 `_goal_brief()`；
+    SessionStart 有目标注入 brief，无目标注入目标导向协议提示
+  - 新命令 `/longrun-goal`（`do_goal()`），不推进 turn、不触发 `do_begin_turn`
+  - Stop 目标门禁 `_goal_stop_gate()`（先于归档/TTS）：`aligning` 吸收【对齐结论】、
+    【目标固化】合格则固化（不合格拦截一次）；`active` 要求合格【目标复核】（缺块/
+    缺条目/done 无证据 → `{"decision":"block","reason":...}`）；模型输出【目标固化】
+    改写已固化目标 → 拦截；`stop_hook_active` 时只拦一次防死循环；被拦时不归档不播报
+  - `_flush_pending_turn_archive()` 传 goal 给 turn_archive
+- `turn_archive.py`：`build_payload` / `archive` / `flush_pending` 增加 `goal` 参数，
+  归档内容新增「## 目标与验收清单」段（精确导向 / 约束 / 对齐结论 / 验收进度 + 证据）
+- `workflow_manager.py`：新增 `LongRunAgent.set_goal / get_goal / check_goal /
+  add_goal_criterion / add_alignment_decision / freeze_goal / clear_goal /
+  render_goal_brief`；`archive_turn()` 自动带 goal
+- `cli.py`：新增 `agent-longrun goal show|set|add|check|reopen|freeze|clear`
+- `longrun_install.py`：`MODULES` 加 `goal.py`；`COMMANDS` 加 `longrun-goal`；
+  `install_claude()` 把 `skills/goal-oriented/SKILL.md` 装到
+  `~/.claude/skills/goal-oriented/`
+- 新 skill：`skills/goal-oriented/SKILL.md`（对齐 → 固化 → 复核；禁止目标偷换与代理指标）
+- 文档：`rules/00-entry.md`（进入后必须做的五件事 + 禁止项）、`CLAUDE.md`（目标导向章节）
+- 测试：新增 `tests/test_goal.py`（42 个用例：goal CRUD / 命令与块解析 / Stop 门禁 /
+  回灌 / 归档 / API / CLI / 安装表）；`tests/conftest.py` 隔离 `SETTINGS_PATH`
+  （修复 PID 复用命中旧 stamp 导致的 `config_change_warning` 偶发失败）；
+  `test_install_claude_uses_wildcard_matcher` 隔离 `SKILLS_DIR`；
+  全量 `226 passed, 1 skipped`
+- 备份：`.backups/20270101_goal-oriented/`；问题记录：`BUG_DESCRIPTION.md`
+
+### 2027-01-01 · 目标块解析加固（修复行内提及误触发 / 扁平固化误冻结）
+
+- 上线后的真实误触发：模型汇报文字里行内引用块名（如
+  ``- 块解析：`【对齐结论】` / `【目标固化】`（导向：/ 约束：/ 验收：）``），
+  旧解析按「任意位置出现块头」匹配 → 把说明文字吸收为对齐结论，并把跟随的
+  列表行按扁平格式冻结成 `goal.json`（phase=active，12 条垃圾验收）。
+- `goal.py`：块头改为**独占一行**（行首，允许 `>` 引用前缀；半角 `[]` 仍接受），
+  行内提及不算块；`parse_freeze_block` 强制分节格式（导向：/ 约束：/ 验收：），
+  不再接受扁平回退；块体逐行剥引用前缀，遇到下一个块头行结束。
+- 回归测试：`tests/test_goal.py` 新增 5 个（行内提及不解析、固化块必须分节、
+  `>` 引用块可用、对齐阶段行内提及不产生 goal、执行阶段行内提及不触发改写拦截）；
+  全量 `231 passed, 1 skipped`。
+- 清除误生成的 `Agent-LongRun-Framework/.longrun/claude/goal.json`（`.longrun` 不入库）。
